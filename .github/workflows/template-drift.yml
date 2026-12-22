@@ -1,0 +1,17 @@
+name: Template drift
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check repository openwrt_targets.py copies against the shared template
+        run: python3 scripts/check_template_drift.py --remote --owner hello-yunshu --ref main

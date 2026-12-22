@@ -1,0 +1,1 @@
+"""Built-in watcher adapters shipped with the shared release automation."""

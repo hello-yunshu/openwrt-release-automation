@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Shared Python tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+      - name: Render template smoke check
+        run: python3 scripts/render_openwrt_targets.py --profile pkgtype-sdk >/dev/null

@@ -1,0 +1,210 @@
+name: Watch OpenWrt stable releases
+description: >-
+  Detect new OpenWrt stable/oldstable point releases, run a thin repository
+  adapter or the built-in target registry adapter, open or update a
+  qualification pull request, wait for checks, and merge only when green.
+
+inputs:
+  token:
+    description: GitHub token with contents, pull-requests, and issues write permission.
+    required: true
+  config:
+    description: Repository watcher configuration path relative to the repository root.
+    required: false
+    default: .github/openwrt-release-watch.json
+  ref:
+    description: Base branch to check out and target for the qualification pull request.
+    required: false
+    default: main
+
+runs:
+  using: composite
+  steps:
+    - name: Validate automation token
+      shell: bash
+      env:
+        AUTOMATION_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        if [ -z "${AUTOMATION_TOKEN}" ]; then
+          echo "::error::automation token is empty; pass github.token or a repository automation secret"
+          exit 1
+        fi
+
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.ref }}
+        fetch-depth: 0
+        token: ${{ inputs.token }}
+
+    - name: Detect new OpenWrt stable releases
+      id: detect
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../../src
+        CONFIG: ${{ inputs.config }}
+      run: |
+        set -euo pipefail
+        python3 -m openwrt_release_automation.runner \
+          --root "${GITHUB_WORKSPACE}" \
+          --config "${CONFIG}" \
+          --github-output "${GITHUB_OUTPUT}"
+
+    - name: Report new release series needing manual review
+      if: steps.detect.outputs.manual != ''
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../../src
+        GH_TOKEN: ${{ inputs.token }}
+        CONFIG: ${{ inputs.config }}
+        VERSIONS: ${{ steps.detect.outputs.manual }}
+      run: |
+        set -euo pipefail
+        for version in $(echo "${VERSIONS}" | tr ',' ' '); do
+          title=$(python3 -m openwrt_release_automation.render \
+            --config "${CONFIG}" --key manualIssueTitle --set version="${version}")
+          body=$(python3 -m openwrt_release_automation.render \
+            --config "${CONFIG}" --key manualIssueBody --set version="${version}")
+          existing=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+          fi
+        done
+
+    - name: Open qualification pull request for candidate release
+      id: candidate
+      if: steps.detect.outputs.changed == 'true'
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../../src
+        GH_TOKEN: ${{ inputs.token }}
+        CONFIG: ${{ inputs.config }}
+        VERSIONS: ${{ steps.detect.outputs.versions }}
+        BASE_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        slug=$(echo "${VERSIONS}" | tr ',' '-')
+        branch_prefix=$(python3 -m openwrt_release_automation.render --config "${CONFIG}" --get branchPrefix)
+        branch="${branch_prefix}-${slug}"
+        git fetch origin "${BASE_REF}"
+        git switch -C "${branch}" "origin/${BASE_REF}"
+        python3 -m openwrt_release_automation.runner \
+          --root "${GITHUB_WORKSPACE}" \
+          --config "${CONFIG}" \
+          --write \
+          --files-output "${RUNNER_TEMP}/openwrt-release-files.txt"
+        if [ ! -s "${RUNNER_TEMP}/openwrt-release-files.txt" ]; then
+          echo "::error::watcher reported candidates for OpenWrt ${VERSIONS} but no files changed"
+          exit 1
+        fi
+        mapfile -t touched < "${RUNNER_TEMP}/openwrt-release-files.txt"
+        git add -- "${touched[@]}"
+        if git diff --cached --quiet; then
+          echo "::error::watcher reported candidates for OpenWrt ${VERSIONS} but no files changed"
+          exit 1
+        fi
+        commit_subject=$(python3 -m openwrt_release_automation.render \
+          --config "${CONFIG}" --key commitSubject --set versions="${VERSIONS}")
+        git commit -m "${commit_subject}"
+        git push --force origin "${branch}"
+        pr=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${branch}" --state open --json number --jq '.[0].number // empty')
+        if [ -z "${pr}" ]; then
+          pr_title=$(python3 -m openwrt_release_automation.render \
+            --config "${CONFIG}" --key prTitle --set versions="${VERSIONS}")
+          pr_body=$(python3 -m openwrt_release_automation.render \
+            --config "${CONFIG}" --key prBody --set versions="${VERSIONS}")
+          gh pr create --repo "${GITHUB_REPOSITORY}" --base "${BASE_REF}" --head "${branch}" \
+            --title "${pr_title}" --body "${pr_body}"
+          pr=$(gh pr view "${branch}" --repo "${GITHUB_REPOSITORY}" --json number --jq .number)
+        fi
+        {
+          echo "pr=${pr}"
+          echo "branch=${branch}"
+          echo "sha=$(git rev-parse HEAD)"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Wait for qualification and merge only on success
+      if: steps.candidate.outputs.pr != ''
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../../src
+        GH_TOKEN: ${{ inputs.token }}
+        CONFIG: ${{ inputs.config }}
+        PR: ${{ steps.candidate.outputs.pr }}
+        HEAD_SHA: ${{ steps.candidate.outputs.sha }}
+        VERSIONS: ${{ steps.detect.outputs.versions }}
+      run: |
+        set -euo pipefail
+        wait_attempts=$(python3 -m openwrt_release_automation.render --config "${CONFIG}" --get waitAttempts)
+        outcome='timeout'
+        head="${HEAD_SHA}"
+        checks_json='[]'
+        for _ in $(seq 1 "${wait_attempts}"); do
+          checks_json=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/commits/${head}/check-runs?per_page=100" 2>/dev/null | jq '[.[].check_runs[] | {name: .name, state: (if .status != "completed" then "PENDING" else ((.conclusion // "cancelled") | ascii_upcase) end), bucket: (if .status != "completed" then "pending" elif (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped") then "pass" elif (.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure") then "fail" else "cancel" end)}]' 2>/dev/null || echo '[]')
+          total=$(jq 'length' <<<"${checks_json}")
+          if [ "${total}" -gt 0 ]; then
+            pending=$(jq '[.[] | select(.bucket=="pending")] | length' <<<"${checks_json}")
+            failed=$(jq '[.[] | select(.bucket=="fail" or .bucket=="cancel" or .bucket=="cancelled")] | length' <<<"${checks_json}")
+            if [ "${failed}" -gt 0 ]; then
+              outcome='failed'
+              break
+            fi
+            if [ "${pending}" -eq 0 ]; then
+              outcome='passed'
+              break
+            fi
+          fi
+          sleep 20
+        done
+
+        if [ "${outcome}" = passed ]; then
+          for _ in $(seq 1 30); do
+            state=$(gh pr view "${PR}" --repo "${GITHUB_REPOSITORY}" --json mergeStateStatus --jq .mergeStateStatus)
+            case "${state}" in
+              CLEAN|HAS_HOOKS) break ;;
+              BEHIND) gh pr update-branch "${PR}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || true ;;
+              DIRTY) state=DIRTY; break ;;
+            esac
+            sleep 10
+          done
+          if [ "${state}" = CLEAN ] || [ "${state}" = HAS_HOOKS ]; then
+            gh pr merge "${PR}" --repo "${GITHUB_REPOSITORY}" --merge --delete-branch
+            failure_title=$(python3 -m openwrt_release_automation.render \
+              --config "${CONFIG}" --key failureIssueTitle --set versions="${VERSIONS}")
+            existing_issue=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${failure_title}\"" --json number --jq '.[0].number // empty')
+            if [ -n "${existing_issue}" ]; then
+              success_comment=$(python3 -m openwrt_release_automation.render \
+                --config "${CONFIG}" --key successIssueComment --set versions="${VERSIONS}" --set pr="${PR}")
+              gh issue comment "${existing_issue}" --repo "${GITHUB_REPOSITORY}" --body "${success_comment}"
+              gh issue close "${existing_issue}" --repo "${GITHUB_REPOSITORY}" --reason completed
+            fi
+            echo "OpenWrt ${VERSIONS} qualification passed; pull request #${PR} merged"
+            exit 0
+          fi
+          outcome="merge-blocked-${state}"
+        fi
+
+        failed_checks=$(jq -r '.[] | select(.bucket!="pass" and .bucket!="skipping") | "- \(.name): \(.state)"' <<<"${checks_json}")
+        if [ -z "${failed_checks}" ]; then failed_checks="- （未取得完成状态：${outcome}）"; fi
+        pr_url="https://github.com/${GITHUB_REPOSITORY}/pull/${PR}"
+        pr_comment=$(python3 -m openwrt_release_automation.render \
+          --config "${CONFIG}" --key failurePrComment \
+          --set versions="${VERSIONS}" --set outcome="${outcome}" --set checks="${failed_checks}")
+        gh pr comment "${PR}" --repo "${GITHUB_REPOSITORY}" --body "${pr_comment}"
+        title=$(python3 -m openwrt_release_automation.render \
+          --config "${CONFIG}" --key failureIssueTitle --set versions="${VERSIONS}")
+        body=$(python3 -m openwrt_release_automation.render \
+          --config "${CONFIG}" --key failureIssueBody \
+          --set versions="${VERSIONS}" --set outcome="${outcome}" --set pr_url="${pr_url}" --set checks="${failed_checks}")
+        existing=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+        if [ -n "${existing}" ]; then
+          gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
+        else
+          gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+        fi
+        exit 1
