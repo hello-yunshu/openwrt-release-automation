@@ -31,6 +31,7 @@ def load_adapter(spec: str, root: Path) -> ModuleType:
     if module_spec is None or module_spec.loader is None:
         raise RuntimeError(f"cannot load watcher adapter: {path}")
     module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_name] = module
     module_spec.loader.exec_module(module)
     if not callable(getattr(module, "detect", None)) or not callable(getattr(module, "write", None)):
         raise RuntimeError(f"{path}: adapter must define detect(root, index) and write(root, detection)")

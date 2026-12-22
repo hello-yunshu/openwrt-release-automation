@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - uses: hello-yunshu/openwrt-release-automation/.github/actions/watch-openwrt@v1.0.0
+      - uses: hello-yunshu/openwrt-release-automation/.github/actions/watch-openwrt@v1.0.1
         with:
           token: ${{ secrets.PIN_PUSH_TOKEN || secrets.FEED_DISPATCH_TOKEN || github.token }}
 ```

@@ -135,13 +135,17 @@ class RunnerTests(unittest.TestCase):
                 json.dumps({"adapter": "scripts/adapter.py"}))
             (root / "scripts").mkdir()
             (root / "scripts/adapter.py").write_text(
+                "from dataclasses import dataclass\n"
                 "from pathlib import Path\n"
+                "@dataclass\n"
+                "class State:\n"
+                "    versions: list\n"
                 "def detect(root, index):\n"
                 "    versions = [index.get('stable_version')]\n"
                 "    return {'changed': True, 'versions': versions, 'manual': ['26.04.0'],\n"
-                "            'messages': ['custom hook ran'], 'state': versions}\n"
+                "            'messages': ['custom hook ran'], 'state': State(versions)}\n"
                 "def write(root, detection):\n"
-                "    Path(root, 'HOOK.txt').write_text(','.join(detection['versions']))\n"
+                "    Path(root, 'HOOK.txt').write_text(','.join(detection['state'].versions))\n"
                 "    return ['HOOK.txt']\n")
             versions_file = root / "versions.json"
             versions_file.write_text(json.dumps({"stable_version": "25.12.8"}))
@@ -163,7 +167,7 @@ class TemplateTests(unittest.TestCase):
             text = render_openwrt_targets.render(profile)
             compile(text, f"openwrt_targets_{profile}.py", "exec")
             self.assertIn(f'TEMPLATE_PROFILE = "{profile}"', text)
-            self.assertIn('TEMPLATE_VERSION = "1.0.0"', text)
+            self.assertIn(f'TEMPLATE_VERSION = "{render_openwrt_targets.VERSION}"', text)
             self.assertNotIn("__TEMPLATE_", text)
 
     def test_runtime_registry_profile_preserves_api(self):
