@@ -1,10 +1,11 @@
 # openwrt-release-automation
 
-Shared OpenWrt stable-release watcher infrastructure for `hello-yunshu` package repositories.
+Shared OpenWrt release-watcher and LuCI UI-gate infrastructure for `hello-yunshu` package repositories.
 
 It provides:
 
 - a composite GitHub Action at `.github/actions/watch-openwrt/action.yml` that checks out the caller repository, detects new `stable_version` / `oldstable_version` point releases, opens/updates a qualification pull request, waits for checks, and merges only when green;
+- a reusable workflow at `.github/workflows/reusable-real-luci-ui.yml` that prepares a disposable OpenWrt rootfs container with real LuCI and runs the caller repository's Real LuCI UI gate suites (`cfi`, `nginx`, `upnp`, `pm`);
 - shared Python implementation under `src/openwrt_release_automation/` with tests under `tests/`;
 - a standardized `templates/openwrt_targets.py` template that is rendered into each repository's local `scripts/openwrt_targets.py` so CI and tests still work offline with a direct import or `python3 scripts/openwrt_targets.py`.
 
@@ -32,6 +33,23 @@ jobs:
 The caller keeps its own `on.schedule` cron and minimal `permissions`. Pin the action to an immutable tag or commit SHA.
 
 Optional repository configuration lives at `.github/openwrt-release-watch.json`; omitted keys use the defaults in `src/openwrt_release_automation/config.py`.
+
+## Calling the shared Real LuCI UI Gate
+
+`.github/workflows/reusable-real-luci-ui.yml` is the shared environment and execution wrapper for the four LuCI plugin repositories. Callers keep their own `.github/workflows/real-luci-ui.yml` (triggers, permissions, concurrency, `real-luci-ui` compatibility job), `tests/real-luci-ui-provision.sh` and `tests/real-luci-ui*.cjs` assertion scripts, and pass a `suite` value (`cfi`, `nginx`, `upnp` or `pm`):
+
+```yaml
+jobs:
+  ui_gate:
+    uses: hello-yunshu/openwrt-release-automation/.github/workflows/reusable-real-luci-ui.yml@real-luci-ui-gate-v1
+    with:
+      suite: cfi
+      mode: smoke
+      language: auto
+      timeout_minutes: 90
+```
+
+The shared workflow resolves the language matrix, boots `openwrt/rootfs:x86_64-24.10.8`, installs packages with bounded retries, compiles the selected LuCI catalog, installs Playwright and the checksum-pinned Aurora theme, provisions the caller working tree, runs the suite scripts, uploads evidence and cleans up the container. Callers reference the single version tag `real-luci-ui-gate-v1`; upgrade by moving that tag to a newer shared commit rather than pinning a commit SHA.
 
 ## Built-in adapter
 
